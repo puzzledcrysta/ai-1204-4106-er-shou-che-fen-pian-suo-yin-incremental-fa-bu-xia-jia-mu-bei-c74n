@@ -27,6 +27,11 @@
    - 零命中或空桶场景安全输出 `is_empty_result=True`、`coverage_ratio=0.0` 及 `None` 条件均值。
 7. **跨模块一致性审计（M7 `shard_audit_trail`）**
    - 联动 M3、M4、M5、M6 交叉核验：磁盘清单校验和、注册文档数 vs 清单文档数 vs 实际可检索文档数、物理僵尸数为 0、指针版本单调递增及回滚工单完整，落盘至 `audit_records`。
+8. **改价/迁区车源归属迁移（M8 `ownership_migrator`）**
+   - 单条改价或迁区事件驱动跨分片归属迁移：源片物理迁出与目标片原子迁入在同一 `BEGIN IMMEDIATE` 事务内提交，迁移后全国检索只显示一份，旧归属即时查不到旧价。
+   - 已售车源随迁时墓碑同步迁至新归属分片，目标片清单与数值统计均不计入该在售车源，清理层仍按售出处理。
+   - `migration_ledger`（幂等台账）+ `vin_ownership`（归属台账）保证：晚到的旧修订号记录被 `stale_rejected` 拦截、同批重试与续跑幂等重放不重复。
+   - 迁移提交与其他发布并发竞争时按有界重试裁定：`proceed_with_fresh_versions`（照常迁出，以检索层归属去重封顶短期双份风险）或 `defer_to_next_round`（整台暂缓，旧价多挂一轮），并在 `ConcurrencyDecision.rationale` 中说明裁定依据。
 
 ## 2. 模块依赖拓扑（无环 DAG）
 
@@ -48,6 +53,10 @@ facet_retriever (M6)
         │
         ▼
 shard_audit_trail (M7)
+
+ownership_migrator (M8) ──▶ M1/M2 公共边界（分类器与清单装配）
+        │                  M4（调用方事务内指针提交）
+        └──▶ facet_retriever (M6) 经 vin_ownership 台账做跨片 VIN 去重
 ```
 
 跨模块导入严格限制在 `__init__`、`contracts`、`service` 公开边界，不穿透兄弟模块私有算法文件。
@@ -62,6 +71,8 @@ shard_audit_trail (M7)
 | `tombstone_ledger` | `(vin, shard_key)` | `reason, sold_at_ms, swept_generation_id, status` | 已售/下架车源逻辑墓碑与清理状态 |
 | `cache_control` | `scope_key` | `cache_epoch, policy_digest, updated_at_ms, last_reason` | 全局缓存失效纪元与策略摘要 |
 | `audit_records` | `audit_id` | `active_shard_count, zombie_count, mismatch_count, passed, checksum, report_json` | 跨模块审计证书持久化台账 |
+| `vin_ownership` | `vin` | `shard_key, revision_seq, event_ts_ms, migration_id, updated_at_ms` | 车源当前唯一权威归属分片与已应用修订号下限 |
+| `migration_ledger` | `migration_id` | `vin, from_shard_key, to_shard_key, revision_seq, sold_carry_forward, status, decision_json` | 迁移幂等台账（`(vin, revision_seq)` 唯一），支撑重试重放与暂缓续跑 |
 
 ## 4. HTTP JSON API 契约
 
@@ -71,5 +82,6 @@ shard_audit_trail (M7)
 - `POST /api/delist`：输入 `{items: [{vin, reason, sold_at_ms, shard_key?}]}`，写入墓碑并刷新缓存纪元。
 - `POST /api/sweep`：输入 `{shard_keys?, min_zombie_ratio?, actor?}`，执行物理压缩清理并返回清除统计。
 - `POST /api/rollback`：输入 `{target_generation_id?, shard_keys?, actor?, reason?}`，执行多分片原子回滚并返回 `RollbackTicket`。
+- `POST /api/migrate`：输入 `{vin, revision_seq, event_ts_ms?, new_price_wan?, new_city?, migration_id?, max_attempts?}`，执行一次改价/迁区归属迁移，返回含并发裁定依据的 `MigrationResult`；重试同键请求幂等重放，旧修订号返回 `stale_rejected`。
 - `POST /api/search` / `GET /api/search`：执行分面过滤与异构融合排序，返回命中列表、分面计数与安全评估指标。
 - `GET /api/audit`：默认执行实时跨模块审计并落盘；传 `?mode=history` 查询历史审计单。

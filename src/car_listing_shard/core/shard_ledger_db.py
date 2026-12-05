@@ -154,6 +154,31 @@ class ShardLedgerDB:
         checksum TEXT NOT NULL,
         report_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS vin_ownership (
+        vin TEXT PRIMARY KEY,
+        shard_key TEXT NOT NULL,
+        revision_seq INTEGER NOT NULL,
+        event_ts_ms INTEGER NOT NULL,
+        migration_id TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS migration_ledger (
+        migration_id TEXT PRIMARY KEY,
+        vin TEXT NOT NULL,
+        from_shard_key TEXT,
+        to_shard_key TEXT,
+        revision_seq INTEGER NOT NULL,
+        event_ts_ms INTEGER NOT NULL,
+        sold_carry_forward INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        decision_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_migration_vin_revision
+    ON migration_ledger(vin, revision_seq);
     """
 
     def __init__(self, data_dir: Path | str) -> None:
@@ -255,6 +280,27 @@ class ShardLedgerDB:
             return int(row["cache_epoch"])
         with self.transaction(immediate=True) as local_conn:
             return self.bump_cache_epoch(reason, policy_digest, scope_key, conn=local_conn)
+
+    def read_vin_ownership_map(self) -> dict[str, dict[str, Any]]:
+        """Read the authoritative per-VIN ownership registry written by ownership migrations."""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT vin, shard_key, revision_seq, event_ts_ms, migration_id, updated_at_ms "
+                "FROM vin_ownership"
+            ).fetchall()
+            return {
+                str(row["vin"]).upper(): {
+                    "shard_key": str(row["shard_key"]),
+                    "revision_seq": int(row["revision_seq"]),
+                    "event_ts_ms": int(row["event_ts_ms"]),
+                    "migration_id": str(row["migration_id"]),
+                    "updated_at_ms": int(row["updated_at_ms"]),
+                }
+                for row in rows
+            }
+        finally:
+            conn.close()
 
     def manifest_path_for(self, shard_key: str, generation_id: str) -> Path:
         """Compute deterministic filesystem path for a shard generation manifest."""

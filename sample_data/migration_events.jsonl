@@ -1,0 +1,3 @@
+{"vin":"LSVAM4187N2100001","revision_seq":10,"event_ts_ms":1765001000000,"new_price_wan":9.6,"migration_id":"mig-demo-reprice-0001","actor":"sample_migration","note":"magotan 15.8 -> 9.6 万: north__midrange -> north__economy"}
+{"vin":"LGXCE6CB6N0100007","revision_seq":10,"event_ts_ms":1765001100000,"new_city":"chengdu","migration_id":"mig-demo-relocate-0002","actor":"sample_migration","note":"byd han hangzhou -> chengdu: east__midrange -> west__midrange"}
+{"vin":"LBV5S3108M5100002","revision_seq":10,"event_ts_ms":1765001200000,"new_price_wan":47.5,"migration_id":"mig-demo-sold-0003","actor":"sample_migration","note":"sold bmw 325li 26.9 -> 47.5 万: north__premium -> north__luxury, tombstone carries forward"}

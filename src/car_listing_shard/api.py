@@ -24,6 +24,8 @@ from car_listing_shard.core.shard_ledger_db import (
 from car_listing_shard.facet_retriever.contracts import FacetSearchQuery
 from car_listing_shard.facet_retriever.service import FacetRetrieverService
 from car_listing_shard.generation_pointer.service import GenerationPointerService
+from car_listing_shard.ownership_migrator.contracts import MigrationRequest
+from car_listing_shard.ownership_migrator.service import OwnershipMigratorService
 from car_listing_shard.rollback_coordinator.service import RollbackCoordinatorService
 from car_listing_shard.shard_audit_trail.service import ShardAuditTrailService
 from car_listing_shard.tombstone_sweeper.contracts import TombstoneMarkRequest
@@ -37,6 +39,7 @@ ROUTE_SPEC = [
     {"method": "POST", "path": "/api/delist", "summary": "Write sold/delisted vehicle tombstones into SQLite WAL"},
     {"method": "POST", "path": "/api/sweep", "summary": "Physically vacuum tombstoned zombie listings from active shards"},
     {"method": "POST", "path": "/api/rollback", "summary": "Atomically roll back shards and invalidate query cache epoch"},
+    {"method": "POST", "path": "/api/migrate", "summary": "Atomic reprice/relocation ownership migration with idempotent replay"},
     {"method": "POST", "path": "/api/search", "summary": "Faceted hybrid search with RRF rank fusion and safe empty metrics"},
     {"method": "GET", "path": "/api/audit", "summary": "Cross-module shard integrity audit and zero-zombie verification"},
 ]
@@ -54,6 +57,7 @@ class ShardApiContext:
         self.pointers = GenerationPointerService(self.ledger)
         self.sweeper = TombstoneSweeperService(self.ledger)
         self.rollback = RollbackCoordinatorService(self.ledger)
+        self.migrator = OwnershipMigratorService(self.ledger, self.topology)
         self.retriever = FacetRetrieverService(self.ledger, self.topology)
         self.auditor = ShardAuditTrailService(self.ledger)
 
@@ -178,6 +182,32 @@ def dispatch_call(
                 reason=reason,
             )
             return HTTPStatus.OK, ticket.to_dict()
+
+        if verb == "POST" and clean_path == "/api/migrate":
+            vin = str(payload.get("vin", "")).strip()
+            if not vin:
+                return HTTPStatus.BAD_REQUEST, {"error": "vin is required"}
+            revision_raw = payload.get("revision_seq")
+            if revision_raw is None:
+                return HTTPStatus.BAD_REQUEST, {"error": "revision_seq is required"}
+            if payload.get("new_price_wan") is None and not payload.get("new_city"):
+                return HTTPStatus.BAD_REQUEST, {"error": "new_price_wan or new_city is required"}
+            request = MigrationRequest(
+                vin=vin,
+                revision_seq=int(revision_raw),
+                event_ts_ms=int(payload.get("event_ts_ms", int(time.time() * 1000))),
+                new_price_wan=_optional_float(payload.get("new_price_wan")),
+                new_city=str(payload["new_city"]).strip().lower() if payload.get("new_city") else None,
+                migration_id=str(payload["migration_id"]) if payload.get("migration_id") else None,
+                actor=str(payload.get("actor", "api_migrator")),
+                reason=str(payload.get("reason", "api_reprice_or_relocation")),
+            )
+            max_attempts_raw = payload.get("max_attempts")
+            result = ctx.migrator.migrate_listing(
+                request,
+                max_attempts=int(max_attempts_raw) if max_attempts_raw is not None else None,
+            )
+            return HTTPStatus.OK, result.to_dict()
 
         if clean_path == "/api/search" and verb in {"POST", "GET"}:
             src: dict[str, Any] = payload if verb == "POST" else {

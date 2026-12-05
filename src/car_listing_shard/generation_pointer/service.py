@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Iterable
 
@@ -96,15 +97,38 @@ class GenerationPointerService:
         active = {p.shard_key: p.pointer_version for p in self.list_active_pointers()}
         return {key: active.get(key, 0) for key in shard_keys}
 
-    def commit_pointers(self, requests: Iterable[PointerCommitRequest]) -> BatchCommitResult:
-        """Atomically commit a batch of shard pointers; rolls back all if any version is stale."""
+    def commit_pointers(
+        self,
+        requests: Iterable[PointerCommitRequest],
+        conn: sqlite3.Connection | None = None,
+    ) -> BatchCommitResult:
+        """Atomically commit a batch of shard pointers; rolls back all if any version is stale.
+
+        When `conn` is provided, the commits execute inside the caller's transaction and the
+        caller owns cache-epoch invalidation (`cache_epoch_after` is returned as 0). This lets
+        higher-level coordinators (e.g. ownership migration) make multi-shard pointer switches
+        atomic together with their own ledger writes.
+        """
         req_list = sorted(requests, key=lambda r: r.shard_key)
         now_ms = int(time.time() * 1000)
         committed: list[ShardPointerState] = []
 
-        with self.ledger_db.transaction(immediate=True) as conn:
+        if conn is not None:
             for req in req_list:
                 state = apply_optimistic_pointer_commit(conn, req, now_ms=now_ms)
+                committed.append(state)
+            digest = canonical_digest(
+                [(s.shard_key, s.generation_id, s.pointer_version, s.manifest_checksum) for s in committed]
+            )
+            return BatchCommitResult(
+                committed_pointers=committed,
+                cache_epoch_after=0,
+                commit_digest=digest,
+            )
+
+        with self.ledger_db.transaction(immediate=True) as local_conn:
+            for req in req_list:
+                state = apply_optimistic_pointer_commit(local_conn, req, now_ms=now_ms)
                 committed.append(state)
             digest = canonical_digest(
                 [(s.shard_key, s.generation_id, s.pointer_version, s.manifest_checksum) for s in committed]
@@ -113,7 +137,7 @@ class GenerationPointerService:
             cache_epoch = self.ledger_db.bump_cache_epoch(
                 reason=f"pointer_commit:{len(committed)}",
                 policy_digest=policy_digest,
-                conn=conn,
+                conn=local_conn,
             )
 
         return BatchCommitResult(

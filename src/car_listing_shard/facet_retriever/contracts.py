@@ -74,6 +74,7 @@ class RetrievalEvalSummary:
     avg_mileage_km: float | None
     top_fused_score: float | None
     price_band_density: dict[str, int]
+    ownership_dedup_filtered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

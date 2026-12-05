@@ -13,6 +13,7 @@
 - **多分片原子回滚与缓存失效（`rollback_coordinator`）**：预校验目标世代清单完整性、防止已售车源在旧世代复活，并同步递增 `cache_epoch` 即时驱逐过期查询缓存。
 - **异构融合分面检索（`facet_retriever`）**：采用分通道归一化 RRF 与有界指数邻近度融合文本 BM25 及价格/里程/车龄信号，并在零命中或空桶场景下安全返回结构化指标。
 - **跨模块审计台账（`shard_audit_trail`）**：联动校验活跃指针、磁盘清单校验和、文档数一致性、零物理僵尸约束与回滚血缘，生成持久化审计单。
+- **改价/迁区归属迁移（`ownership_migrator`）**：单条改价或迁区事件驱动车源跨分片原子迁移——源片迁出与目标片迁入同事务提交，全国检索只显示一份、旧归属查不到旧价；已售车源随迁仍按售出处理且不计入新归属在售统计；`migration_ledger` + `vin_ownership` 双台账拦截晚到旧修订记录并保证重试/续跑幂等；与其他发布并发时按有界重试裁定照常迁出或整台暂缓，并输出裁定依据。
 
 ## 快速运行
 
@@ -33,6 +34,12 @@ PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data delist
   --file sample_data/sold_delist_tombstones.jsonl
 
 PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data sweep
+
+PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data migrate \
+  --vin LSVAM4187N2100001 --new-price 9.6 --revision-seq 10 --event-ts-ms 1765001000000
+
+PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data migrate \
+  --file sample_data/migration_events.jsonl
 
 PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data search \
   --query "tesla battery" --region east --target-price 22 --target-mileage 12000
@@ -61,10 +68,10 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ## 目录结构
 
 - `src/car_listing_shard/core/`：SQLite WAL 账本、原子 JSON 读写、拓扑配置加载与领域异常
-- `src/car_listing_shard/<module>/`：7 个物理隔离的业务子包（各自包含 `__init__.py`、`contracts.py`、核心算法模块与 `service.py`）
+- `src/car_listing_shard/<module>/`：8 个物理隔离的业务子包（各自包含 `__init__.py`、`contracts.py`、核心算法模块与 `service.py`）
 - `src/car_listing_shard/cli.py`：命令行入口
 - `src/car_listing_shard/api.py`：标准库 `ThreadingHTTPServer` 与无副作用 `dispatch_call` 路由层
 - `configs/shard_topology.json`：全国大区、价格带、里程分级、渠道权重与排序参数配置
-- `sample_data/`：全国车源两代增量样本、下架墓碑样本、冲突退化报文与回滚演练配置
+- `sample_data/`：全国车源两代增量样本、下架墓碑样本、冲突退化报文、回滚演练配置与改价/迁区迁移事件样本
 - `tests/`：每模块独立 `unittest` 测试套件与端到端集成测试
 - `docs/DEPTH.md` 与 `docs/SPEC.md`：模块架构、工程陷阱登记与契约规范

@@ -22,6 +22,8 @@ from car_listing_shard.facet_retriever.contracts import FacetSearchQuery
 from car_listing_shard.facet_retriever.service import FacetRetrieverService
 from car_listing_shard.generation_pointer.contracts import PointerCommitRequest
 from car_listing_shard.generation_pointer.service import GenerationPointerService
+from car_listing_shard.ownership_migrator.contracts import MigrationRequest
+from car_listing_shard.ownership_migrator.service import OwnershipMigratorService
 from car_listing_shard.rollback_coordinator.service import RollbackCoordinatorService
 from car_listing_shard.shard_audit_trail.service import ShardAuditTrailService
 from car_listing_shard.tombstone_sweeper.contracts import TombstoneMarkRequest
@@ -277,6 +279,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rb.add_argument("--shard-key", action="append", default=None, help="Optional shard keys to roll back.")
     rb.add_argument("--reason", type=str, default="cli_rollback", help="Audit reason recorded on rollback ticket.")
 
+    mig = subparsers.add_parser(
+        "migrate",
+        help="Atomically migrate one listing's ownership after a reprice (改价) or relocation (迁区).",
+    )
+    mig.add_argument("--vin", type=str, default=None, help="Vehicle VIN to migrate.")
+    mig.add_argument("--new-price", type=float, default=None, help="New price in 10k CNY (改价).")
+    mig.add_argument("--new-city", type=str, default=None, help="New city for relocation (迁区).")
+    mig.add_argument("--revision-seq", type=int, default=None, help="Listing revision of this change event.")
+    mig.add_argument("--event-ts-ms", type=int, default=None, help="Event timestamp in epoch milliseconds.")
+    mig.add_argument("--migration-id", type=str, default=None, help="Idempotency key (auto-derived if omitted).")
+    mig.add_argument("--max-attempts", type=int, default=None, help="Optimistic-commit retry budget.")
+    mig.add_argument("--actor", type=str, default="cli_migrator", help="Operator identity for audit trail.")
+    mig.add_argument("--file", type=str, default=None, help="Optional JSONL file of migration events.")
+
     srch = subparsers.add_parser("search", help="Run faceted hybrid search over active shards.")
     srch.add_argument("--query", type=str, default="", help="Free-text keyword query.")
     srch.add_argument("--region", type=str, default=None, help="Region bucket (north/east/south/west).")
@@ -346,6 +362,51 @@ def main(argv: list[str] | None = None) -> int:
             reason=args.reason,
         )
         output = ticket.to_dict()
+    elif args.command == "migrate":
+        migrator = OwnershipMigratorService(ledger, topology)
+        requests: list[MigrationRequest] = []
+        if args.file:
+            with Path(args.file).open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    text = line.strip()
+                    if not text:
+                        continue
+                    item = json.loads(text)
+                    requests.append(
+                        MigrationRequest(
+                            vin=str(item["vin"]),
+                            revision_seq=int(item["revision_seq"]),
+                            event_ts_ms=int(item.get("event_ts_ms", int(time.time() * 1000))),
+                            new_price_wan=item.get("new_price_wan"),
+                            new_city=item.get("new_city"),
+                            migration_id=item.get("migration_id"),
+                            actor=str(item.get("actor", args.actor)),
+                        )
+                    )
+        if args.vin:
+            if args.revision_seq is None:
+                parser.error("--revision-seq is required when --vin is given")
+            requests.append(
+                MigrationRequest(
+                    vin=args.vin,
+                    revision_seq=args.revision_seq,
+                    event_ts_ms=args.event_ts_ms or int(time.time() * 1000),
+                    new_price_wan=args.new_price,
+                    new_city=args.new_city,
+                    migration_id=args.migration_id,
+                    actor=args.actor,
+                )
+            )
+        if not requests:
+            parser.error("migrate requires --vin or --file")
+        results = [
+            migrator.migrate_listing(req, max_attempts=args.max_attempts).to_dict()
+            for req in requests
+        ]
+        output = {
+            "migrated_count": sum(1 for r in results if r["status"] == "completed"),
+            "results": results,
+        }
     elif args.command == "search":
         retriever = FacetRetrieverService(ledger, topology)
         resp = retriever.search(

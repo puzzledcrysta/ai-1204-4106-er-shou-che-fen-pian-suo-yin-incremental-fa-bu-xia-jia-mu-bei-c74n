@@ -121,6 +121,101 @@ class TestEndToEndShards(unittest.TestCase):
             self.assertTrue(audit_resp["passed"])
             self.assertEqual(audit_resp["total_physical_zombies"], 0)
 
+    def test_http_api_migrate_reprice_then_search_shows_single_owned_copy(self) -> None:
+        sample_dir = Path(__file__).resolve().parents[1] / "sample_data"
+        g1_rows = [json.loads(line) for line in (sample_dir / "national_listings_gen1.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = ShardApiContext(Path(tmpdir))
+            code, pub = dispatch_call(
+                "POST",
+                "/api/publish",
+                {"generation_id": "mig_gen1", "batch_seq": 1, "evaluation_ts_ms": 1765000000000, "records": g1_rows},
+                None,
+                ctx,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(pub["build"]["total_indexed_docs"], 16)
+
+            # Reprice the magotan across the midrange -> economy band boundary.
+            code, mig = dispatch_call(
+                "POST",
+                "/api/migrate",
+                {
+                    "vin": "LSVAM4187N2100001",
+                    "revision_seq": 10,
+                    "event_ts_ms": 1765001000000,
+                    "new_price_wan": 9.6,
+                    "migration_id": "mig-api-0001",
+                },
+                None,
+                ctx,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(mig["status"], "completed")
+            self.assertEqual(mig["migration_scope"], "cross_shard")
+            self.assertEqual(mig["from_shard_key"], "north__midrange")
+            self.assertEqual(mig["to_shard_key"], "north__economy")
+            self.assertEqual(mig["concurrency"]["policy"], "no_conflict")
+
+            # National search shows exactly one copy at the new price.
+            code, national = dispatch_call(
+                "POST", "/api/search", {"brand": "volkswagen", "top_k": 50}, None, ctx
+            )
+            self.assertEqual(code, 200)
+            copies = [h for h in national["hits"] if h["vin"] == "LSVAM4187N2100001"]
+            self.assertEqual(len(copies), 1)
+            self.assertAlmostEqual(copies[0]["price_wan"], 9.6)
+            self.assertEqual(copies[0]["shard_key"], "north__economy")
+
+            # Old ownership can no longer find the old price.
+            code, old_shard = dispatch_call(
+                "POST",
+                "/api/search",
+                {"region_bucket": "north", "price_band": "midrange", "top_k": 50},
+                None,
+                ctx,
+            )
+            self.assertEqual(code, 200)
+            self.assertNotIn("LSVAM4187N2100001", [h["vin"] for h in old_shard["hits"]])
+
+            # Idempotent replay through the API does not duplicate.
+            code, replay = dispatch_call(
+                "POST",
+                "/api/migrate",
+                {
+                    "vin": "LSVAM4187N2100001",
+                    "revision_seq": 10,
+                    "event_ts_ms": 1765001000000,
+                    "new_price_wan": 9.6,
+                    "migration_id": "mig-api-0001",
+                },
+                None,
+                ctx,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(replay["idempotent_replay"])
+
+            # A late stale revision is rejected and cannot pull the car back.
+            code, stale = dispatch_call(
+                "POST",
+                "/api/migrate",
+                {"vin": "LSVAM4187N2100001", "revision_seq": 4, "new_price_wan": 15.8},
+                None,
+                ctx,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(stale["status"], "stale_rejected")
+
+            # Malformed requests are rejected with 400.
+            code, bad = dispatch_call("POST", "/api/migrate", {"vin": "LSVAM4187N2100001"}, None, ctx)
+            self.assertEqual(code, 400)
+
+            # Audit remains green after the migration.
+            code, audit = dispatch_call("GET", "/api/audit", None, None, ctx)
+            self.assertEqual(code, 200)
+            self.assertTrue(audit["passed"])
+
     def test_http_api_returns_409_conflict_on_stale_expected_version(self) -> None:
         sample_dir = Path(__file__).resolve().parents[1] / "sample_data"
         g1_rows = [json.loads(line) for line in (sample_dir / "national_listings_gen1.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]

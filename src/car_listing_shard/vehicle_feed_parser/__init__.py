@@ -7,6 +7,11 @@ from car_listing_shard.vehicle_feed_parser.contracts import (
     ListingRecord,
     RejectedFeedRow,
 )
+from car_listing_shard.vehicle_feed_parser.delta_arbitrator import (
+    build_city_region_map,
+    classify_mileage_tier,
+    classify_price_band,
+)
 from car_listing_shard.vehicle_feed_parser.service import VehicleFeedParserService
 
 __all__ = [
@@ -16,4 +21,7 @@ __all__ = [
     "ListingRecord",
     "RejectedFeedRow",
     "VehicleFeedParserService",
+    "build_city_region_map",
+    "classify_mileage_tier",
+    "classify_price_band",
 ]

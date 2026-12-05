@@ -7,6 +7,11 @@ from car_listing_shard.attr_shard_builder.contracts import (
     ShardNumericProfile,
 )
 from car_listing_shard.attr_shard_builder.service import AttrShardBuilderService
+from car_listing_shard.attr_shard_builder.shard_idf_indexer import (
+    assemble_shard_manifest,
+    make_shard_key,
+    record_to_shard_doc,
+)
 
 __all__ = [
     "AttrShardBuilderService",
@@ -14,4 +19,7 @@ __all__ = [
     "ShardDocument",
     "ShardGenerationManifest",
     "ShardNumericProfile",
+    "assemble_shard_manifest",
+    "make_shard_key",
+    "record_to_shard_doc",
 ]

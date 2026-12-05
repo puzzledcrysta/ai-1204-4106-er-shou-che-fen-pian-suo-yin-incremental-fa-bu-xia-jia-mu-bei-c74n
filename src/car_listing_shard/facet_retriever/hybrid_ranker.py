@@ -196,11 +196,45 @@ def rank_fuse_candidates(
     return hits
 
 
+def dedupe_candidates_by_ownership(
+    candidates: list[tuple[str, str, ShardDocument, ShardGenerationManifest]],
+    ownership_map: dict[str, dict[str, Any]],
+) -> tuple[list[tuple[str, str, ShardDocument, ShardGenerationManifest]], int]:
+    """Collapse cross-shard duplicate VINs so national search shows exactly one copy.
+
+    Implements TRAP-61: the `vin_ownership` ledger is authoritative — any physical copy
+    outside the registered owner shard (concurrent carry-forward stragglers, rollback
+    resurrection, stale feed re-injection) is ineligible even when it is the only copy
+    in the current candidate set. For never-migrated VINs the highest
+    (revision_seq, event_ts_ms) copy wins with a deterministic shard_key tie-break.
+    """
+    best: dict[str, tuple[str, str, ShardDocument, ShardGenerationManifest]] = {}
+    filtered = 0
+    for cand in candidates:
+        shard_key, _, doc, _ = cand
+        owner_row = ownership_map.get(doc.vin)
+        if owner_row is not None and str(owner_row["shard_key"]) != shard_key:
+            filtered += 1
+            continue
+        prev = best.get(doc.vin)
+        if prev is None:
+            best[doc.vin] = cand
+            continue
+        filtered += 1
+        prev_doc = prev[2]
+        cand_rank = (doc.revision_seq, doc.event_ts_ms, shard_key)
+        prev_rank = (prev_doc.revision_seq, prev_doc.event_ts_ms, prev[0])
+        if cand_rank > prev_rank:
+            best[doc.vin] = cand
+    return list(best.values()), filtered
+
+
 def evaluate_retrieval_safely(
     all_hits: list[RankedListingHit],
     returned_hits: list[RankedListingHit],
     total_scanned_docs: int,
     tombstone_filtered_count: int,
+    ownership_dedup_filtered_count: int = 0,
 ) -> RetrievalEvalSummary:
     """Compute zero-hit and empty-bucket safe search evaluation metrics.
 
@@ -234,6 +268,7 @@ def evaluate_retrieval_safely(
             avg_mileage_km=None,
             top_fused_score=None,
             price_band_density={},
+            ownership_dedup_filtered_count=ownership_dedup_filtered_count,
         )
 
     avg_price = round(sum(h.price_wan for h in all_hits) / matched, 4)
@@ -252,4 +287,5 @@ def evaluate_retrieval_safely(
         avg_mileage_km=avg_mileage,
         top_fused_score=top_score,
         price_band_density=dict(sorted(band_density.items())),
+        ownership_dedup_filtered_count=ownership_dedup_filtered_count,
     )

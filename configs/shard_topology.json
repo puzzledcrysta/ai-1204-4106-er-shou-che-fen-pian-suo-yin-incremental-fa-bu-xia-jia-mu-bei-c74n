@@ -32,5 +32,8 @@
     "age_freshness": 0.14
   },
   "rrf_k": 24,
-  "tombstone_vacuum_threshold": 0.15
+  "tombstone_vacuum_threshold": 0.15,
+  "migration": {
+    "max_commit_attempts": 3
+  }
 }

@@ -18,6 +18,7 @@ from car_listing_shard.facet_retriever.contracts import (
     SearchResponse,
 )
 from car_listing_shard.facet_retriever.hybrid_ranker import (
+    dedupe_candidates_by_ownership,
     evaluate_retrieval_safely,
     matches_hard_facets,
     rank_fuse_candidates,
@@ -110,6 +111,11 @@ class FacetRetrieverService:
                 if matches_hard_facets(doc, query):
                     candidates.append((ptr.shard_key, ptr.generation_id, doc, manifest))
 
+        # Collapse cross-shard duplicate VINs against the ownership ledger so a
+        # reprice/relocation migration always surfaces exactly one national copy (TRAP-61).
+        ownership_map = self.ledger_db.read_vin_ownership_map()
+        candidates, ownership_filtered = dedupe_candidates_by_ownership(candidates, ownership_map)
+
         weights = self.topology.get("ranking_weights", {})
         rrf_k = int(self.topology.get("rrf_k", 24))
         ranked_all = rank_fuse_candidates(candidates, query, weights=weights, rrf_k=rrf_k)
@@ -134,6 +140,7 @@ class FacetRetrieverService:
             returned_hits=returned,
             total_scanned_docs=total_scanned,
             tombstone_filtered_count=tombstone_filtered,
+            ownership_dedup_filtered_count=ownership_filtered,
         )
 
         response = SearchResponse(
